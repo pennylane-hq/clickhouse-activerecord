@@ -79,6 +79,18 @@ module ActiveRecord
           args.each { |name| column(name, kind, **options) }
         end
 
+        # Rails 8.2 gives every datetime column a precision of 6, which ClickHouse turns into
+        # DateTime64(6). As on earlier Rails, keep a plain DateTime unless a precision is given.
+        def timestamps(**options)
+          options[:precision] = nil unless options.key?(:precision)
+          super
+        end
+
+        def new_column_definition(name, type, **options) # :nodoc:
+          options[:precision] = nil if %w[datetime timestamp].include?(type.to_s) && !options.key?(:precision)
+          super
+        end
+
         def uuid(*args, **options)
           args.each { |name| column(name, :uuid, **options) }
         end

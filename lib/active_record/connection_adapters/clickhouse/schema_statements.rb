@@ -20,6 +20,17 @@ module ActiveRecord
         # Connection-level failures worth a single retry on a fresh connection.
         RETRYABLE_CONNECTION_ERRORS = [Net::OpenTimeout, EOFError, Errno::ECONNRESET, IOError].freeze
 
+        READ_QUERY = ActiveRecord::ConnectionAdapters::AbstractAdapter.build_read_query_regexp(
+          :show, :describe, :desc, :exists
+        ) # :nodoc:
+        private_constant :READ_QUERY
+
+        def write_query?(sql) # :nodoc:
+          !READ_QUERY.match?(sql)
+        rescue ArgumentError # Invalid encoding
+          !READ_QUERY.match?(sql.b)
+        end
+
         def with_settings(**settings)
           @block_settings ||= {}
           prev_settings = @block_settings
@@ -106,28 +117,13 @@ module ActiveRecord
           end
         end
 
-        def internal_exec_query(sql, name = nil, binds = [], prepare: false, async: false, allow_retry: false)
-          connection_retries = 0
-          begin
-            cast_result(execute(sql, name))
-          rescue ActiveRecord::ActiveRecordError => e
-            raise e
-          rescue Net::ReadTimeout => e
-            raise ActiveRecord::AdapterTimeout, "Response: #{e.message}"
-          rescue *RETRYABLE_CONNECTION_ERRORS => e
-            raise ActiveRecord::ConnectionFailed, "Response: #{e.message}" if connection_retries.positive?
-
-            connection_retries += 1
-            logger&.warn("[clickhouse-activerecord] retrying read query after connection failure (#{e.class}: #{e.message})")
-            begin
-              reconnect
-            rescue StandardError
-              nil
-            end
-            retry
-          rescue StandardError => e
-            raise ActiveRecord::ActiveRecordError, "Response: #{e.message}"
-          end
+        # A read that fails with a connection error (RETRYABLE_CONNECTION_ERRORS, translated to
+        # ConnectionFailed) is retried on a fresh connection, `connection_retries` times (1 by
+        # default). Writes are not retried, as the server may have applied them.
+        def exec_query(sql, name = 'SQL', binds = [], prepare: false)
+          intent = internal_build_intent(sql, name, binds, prepare: prepare, allow_retry: !write_query?(sql))
+          intent.execute!
+          intent.cast_result
         end
 
         def exec_insert_all(inserter, name) # :nodoc:
@@ -327,6 +323,20 @@ module ActiveRecord
         end
 
         private
+
+        # Rails 8.2 runs queries through `with_raw_connection`, which hands every error raised by
+        # the HTTP request to this method. The default lets Net::ReadTimeout (a RuntimeError)
+        # through and makes the rest StatementInvalid.
+        def translate_exception(exception, message:, sql:, binds:)
+          case exception
+          when Net::ReadTimeout
+            ActiveRecord::AdapterTimeout.new(message, sql: sql, binds: binds, connection_pool: @pool)
+          when *RETRYABLE_CONNECTION_ERRORS
+            ActiveRecord::ConnectionFailed.new(message, sql: sql, binds: binds, connection_pool: @pool)
+          else
+            super
+          end
+        end
 
         # Rails 8.2 `columns` reads every table it is given through here, a single table included
         def fetch_column_definitions(tables)
