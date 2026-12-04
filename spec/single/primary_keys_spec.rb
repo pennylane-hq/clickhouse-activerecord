@@ -28,10 +28,10 @@ RSpec.describe 'Primary keys', :migrations do
           expect(connection.primary_keys('pk_test')).to eq(['id'])
 
           if uses_show_columns
-            expect(connection).to have_received(:do_system_execute).with(/SHOW COLUMNS FROM `pk_test`/)
+            expect(connection).to have_received(:do_system_execute).with(/SHOW COLUMNS FROM `pk_test`/, any_args)
             expect(connection).not_to have_received(:table_structure)
           else
-            expect(connection).not_to have_received(:do_system_execute).with(/SHOW COLUMNS/)
+            expect(connection).not_to have_received(:do_system_execute).with(/SHOW COLUMNS/, any_args)
             expect(connection).to have_received(:table_structure).with('pk_test')
           end
         end
