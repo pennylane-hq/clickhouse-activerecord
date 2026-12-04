@@ -18,7 +18,7 @@ module ActiveRecord
           end
 
           def skip_format?
-            system_command? || schema_command? || format_specified? || delete?
+            system_command? || schema_command? || format_specified? || delete? || insert?
           end
 
           private
@@ -37,6 +37,11 @@ module ActiveRecord
 
           def delete?
             /\Adelete from/i.match?(@sql)
+          end
+
+          # On an INSERT, FORMAT names the format of the inserted data, not of a response
+          def insert?
+            /\Ainsert into/i.match?(@sql)
           end
 
         end

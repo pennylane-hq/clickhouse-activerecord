@@ -209,7 +209,7 @@ module ActiveRecord
 
         # Not indexes on clickhouse
         def indexes(table_name, name = nil)
-          []
+          table_name.is_a?(Array) ? table_name.index_with { [] } : []
         end
 
         def add_index_options(table_name, expression, **options)
@@ -328,6 +328,13 @@ module ActiveRecord
 
         private
 
+        # Rails 8.2 `columns` reads every table it is given through here, a single table included
+        def fetch_column_definitions(tables)
+          return super if tables.size < 2
+
+          with_bulk_schema_load { super }
+        end
+
         def perform_query(raw_connection, intent)
           _raw_execute(intent.processed_sql)
         end
@@ -380,7 +387,7 @@ module ActiveRecord
           Clickhouse::TableDefinition.new(self, table_name, **options)
         end
 
-        def new_column_from_field(table_name, field, _definitions)
+        def new_column_from_field(table_name, field, _definitions, _slot = nil)
           type_metadata = fetch_type_metadata(field.sql_type)
           default_value = extract_value_from_default(field.default_expression, field.default_type)
           default_function = extract_default_function(field.default_expression)

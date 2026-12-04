@@ -380,7 +380,14 @@ module ActiveRecord
 
       # SCHEMA STATEMENTS ========================================
 
+      # Given an Array of tables (Rails 8.2 `SchemaCache#add_all`), returns a Hash of
+      # primary keys keyed by table name, read in one request where the server allows it.
       def primary_keys(table_name)
+        if table_name.is_a?(Array)
+          lookup = -> { table_name.index_with { |table| primary_keys(table) } }
+          return table_name.size < 2 ? lookup.call : with_bulk_schema_load(&lookup)
+        end
+
         return @bulk_schema[:primary_keys][table_name] if @bulk_schema&.dig(:primary_keys, table_name)
 
         if Gem::Version.new(server_version) >= Clickhouse::SchemaStatements::BULK_SCHEMA_MIN_VERSION

@@ -240,6 +240,11 @@ module CoreExtensions
       end
 
       def unscope!(*args) # :nodoc:
+        _unscope!(args)
+      end
+
+      # Rails 8.2's `unscope` calls `_unscope!` directly, bypassing `unscope!`
+      def _unscope!(args) # :nodoc:
         self.unscope_values |= args
 
         args.each do |scope|
@@ -247,7 +252,7 @@ module CoreExtensions
           when Symbol
             scope = :left_outer_joins if scope == :left_joins
             if !_valid_unscoping_values.include?(scope)
-              raise ArgumentError, "Called unscope() with invalid unscoping argument ':#{scope}'. Valid arguments are :#{valid_unscoping_values.to_a.join(", :")}."
+              raise ArgumentError, "Called unscope() with invalid unscoping argument ':#{scope}'. Valid arguments are :#{_valid_unscoping_values.to_a.join(", :")}."
             end
             assert_modifiable!
             @values.delete(scope)
