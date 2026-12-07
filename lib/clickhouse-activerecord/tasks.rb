@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'clickhouse-activerecord/structure_dumper'
+
 module ClickhouseActiverecord
   class Tasks
     delegate :connection, :establish_connection, to: ActiveRecord::Base
@@ -14,7 +16,7 @@ module ClickhouseActiverecord
 
     def create
       establish_master_connection
-      connection.create_database @configuration.database
+      connection.create_database database_name
     rescue ActiveRecord::StatementInvalid => e
       if e.cause.to_s.include?('already exists')
         raise ActiveRecord::DatabaseAlreadyExists
@@ -25,7 +27,7 @@ module ClickhouseActiverecord
 
     def drop
       establish_master_connection
-      connection.drop_database @configuration.database
+      connection.drop_database database_name
     end
 
     def purge
@@ -34,30 +36,10 @@ module ClickhouseActiverecord
       create
     end
 
-    def structure_dump(*args)
+    def structure_dump(path, *)
       establish_master_connection
 
-      # get all tables
-      tables = connection.execute("SHOW TABLES FROM #{@configuration.database} WHERE name NOT LIKE '.inner_id.%'")['data'].flatten.map do |table|
-        connection.show_create_table(table, single_line: false).gsub("#{@configuration.database}.", '')
-      end.compact
-
-      # sort view to last
-      tables.sort_by! {|table| table.match(/^CREATE\s+(MATERIALIZED\s+)?VIEW/) ? 1 : 0}
-
-      # get all functions
-      functions = connection.execute("SELECT create_query FROM system.functions WHERE origin = 'SQLUserDefined' ORDER BY name")['data'].flatten
-
-      # put to file
-      File.open(args.first, 'w:utf-8') do |file|
-        functions.each do |function|
-          file.puts function.gsub('\\n', "\n") + ";\n\n"
-        end
-
-        tables.each do |table|
-          file.puts table + ";\n\n"
-        end
-      end
+      StructureDumper.new(connection, database_name).dump(path)
     end
 
     def structure_load(*args)
@@ -118,6 +100,11 @@ module ClickhouseActiverecord
 
     def establish_master_connection
       establish_connection @configuration
+    end
+
+    def database_name
+      @configuration.database.presence ||
+        URI.parse(@configuration.configuration_hash[:url]).path.delete_prefix('/')
     end
 
     def check_target_version
