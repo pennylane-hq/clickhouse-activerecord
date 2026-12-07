@@ -380,11 +380,18 @@ module ActiveRecord
 
       # SCHEMA STATEMENTS ========================================
 
+      # Given an Array of tables (Rails 8.2 `SchemaCache#add_all`), returns a Hash of
+      # primary keys keyed by table name, read in one request where the server allows it.
       def primary_keys(table_name)
+        if table_name.is_a?(Array)
+          lookup = -> { table_name.index_with { |table| primary_keys(table) } }
+          return table_name.size < 2 ? lookup.call : with_bulk_schema_load(&lookup)
+        end
+
         return @bulk_schema[:primary_keys][table_name] if @bulk_schema&.dig(:primary_keys, table_name)
 
         if Gem::Version.new(server_version) >= Clickhouse::SchemaStatements::BULK_SCHEMA_MIN_VERSION
-          structure = do_system_execute("SHOW COLUMNS FROM `#{table_name}`")
+          structure = do_system_execute("SHOW COLUMNS FROM `#{table_name}`", format: 'JSONCompact')
           return structure['data'].select {|m| m[3]&.include?('PRI') }.pluck(0)
         end
 
@@ -421,7 +428,7 @@ module ActiveRecord
           drop_table(table_name, options.merge(if_exists: true))
         end
 
-        execute(schema_creation.accept(td), settings: request_settings)
+        do_system_execute(schema_creation.accept(td), settings: request_settings)
       end
 
       def create_table(table_name, request_settings: {}, **options, &block)
@@ -438,7 +445,7 @@ module ActiveRecord
           drop_table(table_name, options.merge(if_exists: true))
         end
 
-        execute(schema_creation.accept(td), settings: request_settings)
+        do_system_execute(schema_creation.accept(td), settings: request_settings)
 
         if options[:with_distributed]
           distributed_table_name = options.delete(:with_distributed)
@@ -506,7 +513,7 @@ module ActiveRecord
       end
 
       def change_column(table_name, column_name, type, **options)
-        result = execute("ALTER TABLE #{quote_table_name(table_name)} #{change_column_for_alter(table_name, column_name, type, **options)}", nil, settings: {wait_end_of_query: 1, send_progress_in_http_headers: 1})
+        result = do_system_execute("ALTER TABLE #{quote_table_name(table_name)} #{change_column_for_alter(table_name, column_name, type, **options)}", nil, settings: {wait_end_of_query: 1, send_progress_in_http_headers: 1})
         raise "Error parse json response: #{result}" if result.presence && !result.is_a?(Hash)
       end
 

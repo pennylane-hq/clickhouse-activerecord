@@ -20,6 +20,17 @@ module ActiveRecord
         # Connection-level failures worth a single retry on a fresh connection.
         RETRYABLE_CONNECTION_ERRORS = [Net::OpenTimeout, EOFError, Errno::ECONNRESET, IOError].freeze
 
+        READ_QUERY = ActiveRecord::ConnectionAdapters::AbstractAdapter.build_read_query_regexp(
+          :show, :describe, :desc, :exists
+        ) # :nodoc:
+        private_constant :READ_QUERY
+
+        def write_query?(sql) # :nodoc:
+          !READ_QUERY.match?(sql)
+        rescue ArgumentError # Invalid encoding
+          !READ_QUERY.match?(sql.b)
+        end
+
         def with_settings(**settings)
           @block_settings ||= {}
           prev_settings = @block_settings
@@ -52,25 +63,45 @@ module ActiveRecord
           stack.pop
         end
 
-        def execute(sql, name = nil, format: response_format, settings: {})
-          with_response_format(format) do
-            log(sql, [adapter_name, name].compact.join(' ')) do
-              raw_execute(sql, settings: settings)
-            end
-          end
+        def truncate_tables(*table_names)
+          table_names -= views
+          table_names -= dictionaries
+          super(*table_names)
         end
 
         def execute_batch(statements, name = nil, **kwargs)
           statements.each do |statement|
-            execute(statement, name, **kwargs)
+            intent = QueryIntent.new(
+              adapter: self,
+              processed_sql: statement,
+              name: name,
+              batch: true,
+              binds: kwargs[:binds] || [],
+              prepare: kwargs[:prepare] || false,
+              allow_async: kwargs[:async] || false,
+              allow_retry: kwargs[:allow_retry] || false,
+              materialize_transactions: kwargs[:materialize_transactions] != false
+            )
+            intent.execute!
+            intent.finish
+          end
+        end
+
+        def execute(sql, name = nil, format: response_format, settings: {}, **kwargs)
+          with_response_format(format) do
+            with_settings(**settings) do
+              super(sql, name, **kwargs)
+            end
           end
         end
 
         # Execute an SQL query and save the result to a file in stream mode
         # @return [Tempfile]
         def execute_to_file(sql, name = nil, format: response_format, settings: {})
+          intent = internal_build_intent(sql, name)
+
           with_response_format(format) do
-            log(sql, [adapter_name, 'Stream', name].compact.join(' ')) do
+            log(intent, [adapter_name, 'Stream', name].compact.join(' ')) do
               statement = Statement.new(sql, format: response_format)
               result = nil
               @lock.synchronize do
@@ -85,47 +116,35 @@ module ActiveRecord
           end
         end
 
-        def exec_insert(sql, name = nil, _binds = [], _pk = nil, _sequence_name = nil, returning: nil)
-          new_sql = sql.sub(/ (DEFAULT )?VALUES/, " VALUES")
-          with_response_format(nil) { execute(new_sql, name) }
-          nil
-        end
+        def _exec_insert(intent, sequence_name = nil, returning: nil) # :nodoc:
+          apply_returning_to!(intent, returning)
 
-        def internal_exec_query(sql, name = nil, binds = [], prepare: false, async: false, allow_retry: false)
-          connection_retries = 0
-          begin
-            result = execute(sql, name)
-            columns = result['meta'].map { |m| m['name'] }
-            types = {}
-            result['meta'].each_with_index do |m, i|
-              # need use column name and index after commit in 7.2:
-              # https://github.com/rails/rails/commit/24dbf7637b1d5cd6eb3d7100b8d0f6872c3fee3c
-              types[m['name']] = types[i] = type_map.lookup(m['type'])
-            end
-            ActiveRecord::Result.new(columns, result['data'], types)
-          rescue ActiveRecord::ActiveRecordError => e
-            raise e
-          rescue Net::ReadTimeout => e
-            raise ActiveRecord::AdapterTimeout, "Response: #{e.message}"
-          rescue *RETRYABLE_CONNECTION_ERRORS => e
-            raise ActiveRecord::ConnectionFailed, "Response: #{e.message}" if connection_retries.positive?
-
-            connection_retries += 1
-            logger&.warn("[clickhouse-activerecord] retrying read query after connection failure (#{e.class}: #{e.message})")
-            begin
-              reconnect
-            rescue StandardError
-              nil
-            end
-            retry
-          rescue StandardError => e
-            raise ActiveRecord::ActiveRecordError, "Response: #{e.message}"
+          with_response_format(nil) do
+            intent.execute!
+            intent.raw_result
           end
         end
 
-        def exec_insert_all(sql, name)
-          with_response_format(nil) { execute(sql, name) }
-          true
+        # A read that fails with a connection error (RETRYABLE_CONNECTION_ERRORS, translated to
+        # ConnectionFailed) is retried on a fresh connection, `connection_retries` times (1 by
+        # default). Writes are not retried, as the server may have applied them.
+        def exec_query(sql, name = 'SQL', binds = [], prepare: false)
+          intent = internal_build_intent(sql, name, binds, prepare: prepare, allow_retry: !write_query?(sql))
+          intent.execute!
+          intent.cast_result
+        end
+
+        def exec_insert_all(inserter, name) # :nodoc:
+          intent = internal_build_intent(inserter.to_sql, name)
+
+          with_response_format(nil) do
+            intent.execute!
+            intent.raw_result
+          end
+        end
+
+        def affected_rows(result)
+          0
         end
 
         # @link https://clickhouse.com/docs/en/sql-reference/statements/alter/update
@@ -135,9 +154,11 @@ module ActiveRecord
         end
 
         # @link https://clickhouse.com/docs/en/sql-reference/statements/delete
-        def exec_delete(sql, name = nil, _binds = [])
-          log(sql, "#{adapter_name} #{name}") do
-            statement = Statement.new(sql, format: response_format)
+        def delete(arel, name = nil, binds = [])
+          intent = QueryIntent.new(adapter: self, arel: arel, name: name, binds: binds)
+
+          log(intent, "#{adapter_name} #{name}") do
+            statement = Statement.new(intent.processed_sql, format: response_format)
             res = request(statement)
             begin
               data = JSON.parse(res.header['x-clickhouse-summary'])
@@ -149,7 +170,7 @@ module ActiveRecord
         end
 
         def tables(name = nil)
-          result = do_system_execute("SHOW TABLES WHERE name NOT LIKE '.inner_id.%'", name)
+          result = do_system_execute("SHOW TABLES WHERE name NOT LIKE '.inner_id.%'", format: 'JSONCompactEachRowWithNamesAndTypes')
           return [] if result.nil?
           result['data'].flatten
         end
@@ -162,6 +183,12 @@ module ActiveRecord
 
         def materialized_views(name = nil)
           result = do_system_execute("SHOW TABLES WHERE engine = 'MaterializedView'", name)
+          return [] if result.nil?
+          result['data'].flatten
+        end
+
+        def dictionaries(name = nil)
+          result = do_system_execute("SHOW TABLES WHERE engine = 'Dictionary'", name)
           return [] if result.nil?
           result['data'].flatten
         end
@@ -186,7 +213,7 @@ module ActiveRecord
 
         # Not indexes on clickhouse
         def indexes(table_name, name = nil)
-          []
+          table_name.is_a?(Array) ? table_name.index_with { [] } : []
         end
 
         def add_index_options(table_name, expression, **options)
@@ -201,9 +228,11 @@ module ActiveRecord
           tables
         end
 
-        def do_system_execute(sql, name = nil, except_params: [])
-          log_with_debug(sql, [adapter_name, name].compact.join(' ')) do
-            raw_execute(sql, except_params: except_params)
+        def do_system_execute(sql, name = nil, format: response_format, settings: {}, except_params: [])
+          with_response_format(format) do
+            log_with_debug(sql, [adapter_name, name].compact.join(' ')) do
+              _raw_execute(sql, settings: settings, except_params: except_params)
+            end
           end
         end
 
@@ -212,7 +241,7 @@ module ActiveRecord
             `do_execute` is deprecated and will be removed in an upcoming release.
             Please use `execute` instead.
           MSG
-          execute(sql, name, format: format, settings: settings)
+          do_system_execute(sql, name, format: format, settings: settings)
         end
 
         if ::ActiveRecord::version >= Gem::Version.new('7.2')
@@ -237,7 +266,8 @@ module ActiveRecord
           versions = migration_context.migrations.map(&:version)
 
           unless migrated.include?(version)
-            exec_insert "INSERT INTO #{sm_table} (version) VALUES (#{quote(version.to_s)})", nil, nil
+            intent = internal_build_intent("INSERT INTO #{sm_table} (version) VALUES (#{quote(version.to_s)})", "migrate_#{sm_table}")
+            _exec_insert(intent)
           end
 
           inserting = (versions - migrated).select { |v| v < version }
@@ -245,7 +275,7 @@ module ActiveRecord
             if (duplicate = inserting.detect { |v| inserting.count(v) > 1 })
               raise "Duplicate migration #{duplicate}. Please renumber your migrations to resolve the conflict."
             end
-            execute(insert_versions_sql(inserting), nil, format: nil, settings: {max_partitions_per_insert_block: [100, inserting.size].max})
+            do_system_execute(insert_versions_sql(inserting), nil, format: nil, settings: {max_partitions_per_insert_block: [100, inserting.size].max})
           end
         end
 
@@ -279,7 +309,7 @@ module ActiveRecord
         def table_structure(table_name)
           return @bulk_schema[:structures][table_name] if @bulk_schema&.dig(:structures, table_name)
 
-          result = do_system_execute("DESCRIBE TABLE `#{table_name}`", table_name)
+          result = do_system_execute("DESCRIBE TABLE `#{table_name}`", table_name, format: "JSONCompactEachRowWithNamesAndTypes")
           data = result['data']
 
           raise ActiveRecord::StatementInvalid, "Could not find table '#{table_name}'" if data.empty?
@@ -302,11 +332,47 @@ module ActiveRecord
 
         private
 
+        # Rails 8.2 runs queries through `with_raw_connection`, which hands every error raised by
+        # the HTTP request to this method. The default lets Net::ReadTimeout (a RuntimeError)
+        # through and makes the rest StatementInvalid.
+        def translate_exception(exception, message:, sql:, binds:)
+          case exception
+          when Net::ReadTimeout
+            ActiveRecord::AdapterTimeout.new(message, sql: sql, binds: binds, connection_pool: @pool)
+          when *RETRYABLE_CONNECTION_ERRORS
+            ActiveRecord::ConnectionFailed.new(message, sql: sql, binds: binds, connection_pool: @pool)
+          else
+            super
+          end
+        end
+
+        # Rails 8.2 `columns` reads every table it is given through here, a single table included
+        def fetch_column_definitions(tables)
+          return super if tables.size < 2
+
+          with_bulk_schema_load { super }
+        end
+
+        def perform_query(raw_connection, intent)
+          _raw_execute(intent.processed_sql)
+        end
+
+        def cast_result(raw_result)
+          columns = raw_result['meta'].map { |m| m['name'] }
+          types = {}
+          raw_result['meta'].each_with_index do |m, i|
+            # need use column name and index after commit in 7.2:
+            # https://github.com/rails/rails/commit/24dbf7637b1d5cd6eb3d7100b8d0f6872c3fee3c
+            types[m['name']] = types[i] = type_map.lookup(m['type'])
+          end
+          ActiveRecord::Result.new(columns, raw_result['data'], types)
+        end
+
         # One query for all tables. It gives what `DESCRIBE TABLE` gives for the columns (same
         # order, ephemeral columns included) and what `SHOW COLUMNS` gives for the primary keys
         # (alphabetical). Same table filter as `tables`.
         def load_bulk_schema
-          result = do_system_execute(<<~SQL.squish, 'SCHEMA')
+          result = do_system_execute(<<~SQL.squish, 'SCHEMA', format: 'JSONCompactEachRowWithNamesAndTypes')
             SELECT table, name, type, default_kind, default_expression, comment, compression_codec, is_in_primary_key
             FROM system.columns
             WHERE database = currentDatabase() AND table NOT LIKE '.inner_id.%'
@@ -339,7 +405,7 @@ module ActiveRecord
           Clickhouse::TableDefinition.new(self, table_name, **options)
         end
 
-        def new_column_from_field(table_name, field, _definitions)
+        def new_column_from_field(table_name, field, _definitions, _slot = nil)
           type_metadata = fetch_type_metadata(field.sql_type)
           default_value = extract_value_from_default(field.default_expression, field.default_type)
           default_function = extract_default_function(field.default_expression)
@@ -372,7 +438,7 @@ module ActiveRecord
           (%r{\w+\(.*\)} === default)
         end
 
-        def raw_execute(sql, settings: {}, except_params: [])
+        def _raw_execute(sql, settings: {}, except_params: {})
           statement = Statement.new(sql, format: response_format)
           response = request(statement, settings: settings, except_params: except_params)
           statement.processed_response(response)
@@ -459,7 +525,7 @@ module ActiveRecord
             #{table_names_sql}
           SQL
 
-          result = do_system_execute(sql)
+          result = execute(sql)
           return {} if result.nil?
 
           result['data'].to_h { |row| [row[0], row[1]] }

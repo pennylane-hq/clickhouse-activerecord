@@ -62,11 +62,11 @@ RSpec.describe 'Schema cache fill' do
     end
   end
 
-  # Every HTTP request goes through `raw_execute`. System queries are not published as
+  # Every HTTP request goes through `_raw_execute`. System queries are not published as
   # `sql.active_record` events unless the `debug` option is set, so count them here instead.
   def queries_during
     queries = []
-    allow(connection).to receive(:raw_execute).and_wrap_original do |original, sql, **options|
+    allow(connection).to receive(:_raw_execute).and_wrap_original do |original, sql, **options|
       queries << sql
       original.call(sql, **options)
     end
