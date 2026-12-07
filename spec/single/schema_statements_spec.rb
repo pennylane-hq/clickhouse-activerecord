@@ -3,6 +3,32 @@
 RSpec.describe 'ActiveRecord::ConnectionAdapters::Clickhouse::SchemaStatements' do
   let(:connection) { ActiveRecord::Base.connection }
 
+  describe '#execute' do
+    it 'returns the parsed default format' do
+      expect(connection.execute('SELECT 1 AS x')['data']).to eq([[1]])
+    end
+
+    it 'sends the statement without a FORMAT clause when format is nil' do
+      expect(connection.execute('SELECT 1 AS x', nil, format: nil)).to eq("1\n")
+    end
+
+    it 'applies the requested format' do
+      expect(connection.execute('SELECT 1 AS x', nil, format: 'CSV')).to eq("1\n")
+    end
+
+    it 'applies the settings to the request' do
+      result = connection.execute("SELECT getSetting('max_threads') AS x", nil, settings: { max_threads: 3 })
+
+      expect(result['data']).to eq([[3]])
+    end
+
+    it 'restores the default format after the call' do
+      connection.execute('SELECT 1 AS x', nil, format: nil)
+
+      expect(connection.execute('SELECT 1 AS x')).to be_a(Hash)
+    end
+  end
+
   describe '#truncate_tables' do
     before do
       connection.execute('CREATE TABLE truncate_test (id UInt64, name String) ENGINE = MergeTree ORDER BY id')

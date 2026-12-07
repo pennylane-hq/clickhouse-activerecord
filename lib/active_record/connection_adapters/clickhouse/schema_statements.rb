@@ -87,6 +87,14 @@ module ActiveRecord
           end
         end
 
+        def execute(sql, name = nil, format: response_format, settings: {}, **kwargs)
+          with_response_format(format) do
+            with_settings(**settings) do
+              super(sql, name, **kwargs)
+            end
+          end
+        end
+
         # Execute an SQL query and save the result to a file in stream mode
         # @return [Tempfile]
         def execute_to_file(sql, name = nil, format: response_format, settings: {})
