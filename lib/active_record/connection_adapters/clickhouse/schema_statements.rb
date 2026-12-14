@@ -329,7 +329,7 @@ module ActiveRecord
             )
             keys = (schema[:primary_keys][table] ||= [])
             keys << name if in_primary_key.to_i == 1
-            key_expressions[table] = key_expression
+            key_expressions[table] ||= key_expression
           end
           schema[:primary_keys].each do |table, keys|
             schema[:primary_keys][table] = ordered_primary_keys(keys, key_expressions[table])
